@@ -78,9 +78,17 @@ Structure:
 ## Data Flow
 
 ```
-Upload:  input → tar (if needed) → zstd → SHA-256 → X25519+MLKEM768 encrypt → chunk ≤200MB → catbox.moe
-Download: catbox.moe → merge chunks → decrypt → verify SHA-256 → zstd decompress → untar (if needed)
+Upload:  input → tar (if needed) → zstd → SHA-256 → chunk ≤200MB → encrypt each chunk (unique nonce + AAD) → SHA-256 per chunk → catbox.moe
+Download: catbox.moe → verify SHA-256 per chunk (early failure) → decrypt each chunk (AAD verified) → merge plaintext → verify overall SHA-256 → zstd decompress → untar (if needed)
 ```
+
+## Security
+
+- **Hybrid post-quantum encryption** — X25519 ECDH + ML-KEM-768 KEM, combined via HKDF-SHA256 to derive AES-256-GCM key
+- **Per-chunk encryption** — each 200MB chunk is encrypted with an independent nonce, preventing GCM counter overflow (>64GB safety)
+- **Authenticated headers (AAD)** — the crypto header (ephemeral public key + MLKEM ciphertext) and chunk index are passed as AES-GCM associated data, ensuring any header tampering is immediately detected
+- **Per-chunk integrity** — each encrypted chunk has an independent SHA-256 hash stored in metadata; a corrupted chunk is detected immediately after download without wasting bandwidth on subsequent chunks
+- **Overall integrity** — SHA-256 of the original compressed file is verified after full decryption
 
 ## License
 

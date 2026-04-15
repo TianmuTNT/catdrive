@@ -1,10 +1,9 @@
+import base64
 import hashlib
 import shutil
 import uuid
 from pathlib import Path
-
 import click
-
 import catbox
 import chunker
 import compressor
@@ -29,6 +28,10 @@ def _sha256(file_path: Path) -> str:
         while chunk := f.read(8 * 1024 * 1024):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def _scan_structure(path: Path, prefix: str = "") -> list[str]:
@@ -88,31 +91,49 @@ def upload(paths: str, name: str | None):
         click.echo(f"Compressing '{name}'...")
         zst_path, file_type = compressor.compress(path_list, name, temp_dir)
 
-        # Checksum before encryption
+        # Checksum of plaintext zst (verified after download+decrypt)
         checksum = _sha256(zst_path)
         click.echo(f"SHA-256: {checksum}")
 
-        # Generate keypair and encrypt
-        click.echo("Encrypting with X25519+MLKEM768...")
-        pub_keys, priv_keys = crypto.generate_keypair()
-        enc_path = temp_dir / f"{name}.enc"
-        crypto.encrypt_file(pub_keys, zst_path, enc_path)
-        zst_path.unlink()
-
-        # Split into chunks
+        # Split into plaintext chunks BEFORE encryption
         click.echo("Splitting into chunks...")
-        chunks = chunker.split(enc_path, temp_dir)
-        enc_path.unlink()
-        click.echo(f"  {len(chunks)} chunk(s)")
+        plain_chunks = chunker.split(zst_path, temp_dir)
+        zst_path.unlink()
+        click.echo(f"  {len(plain_chunks)} chunk(s)")
 
-        # Upload each chunk
-        click.echo("Uploading chunks...")
-        chunk_urls = {}
-        for i, chunk_path in enumerate(chunks, 1):
-            click.echo(f"  [{i}/{len(chunks)}] Uploading {chunk_path.name}...")
-            url = catbox.upload_file(chunk_path)
-            chunk_urls[str(i)] = url
-            click.echo(f"  [{i}/{len(chunks)}] -> {url}")
+        # One-time hybrid key exchange
+        click.echo("Key exchange: X25519+MLKEM768...")
+        pub_keys, priv_keys = crypto.generate_keypair()
+        sym_key, eph_pk_bytes, ml_ct = crypto.perform_key_exchange(pub_keys)
+
+        # Encrypt and upload each chunk independently
+        click.echo("Encrypting and uploading chunks...")
+        chunk_entries = {}
+        for i, chunk_path in enumerate(plain_chunks, 1):
+            # Read plaintext chunk
+            plain_data = chunk_path.read_bytes()
+            chunk_path.unlink()
+
+            # Encrypt with per-chunk nonce and AAD
+            aad = crypto.build_chunk_aad(eph_pk_bytes, ml_ct, i)
+            enc_data = crypto.encrypt_chunk(sym_key, plain_data, aad)
+            del plain_data  # free memory early
+
+            # Write encrypted chunk to temp file
+            enc_chunk_path = temp_dir / f"enc_chunk_{i}"
+            enc_chunk_path.write_bytes(enc_data)
+
+            # Compute SHA-256 of encrypted chunk (for per-chunk integrity)
+            chunk_hash = _sha256_bytes(enc_data)
+            del enc_data
+
+            # Upload
+            click.echo(f"  [{i}/{len(plain_chunks)}] Uploading ({_human_size(enc_chunk_path.stat().st_size)})...")
+            url = catbox.upload_file(enc_chunk_path)
+            enc_chunk_path.unlink()
+            click.echo(f"  [{i}/{len(plain_chunks)}] -> {url}")
+
+            chunk_entries[str(i)] = {"url": url, "sha256": chunk_hash}
 
         # Build directory structure for folder type
         structure = None
@@ -128,7 +149,11 @@ def upload(paths: str, name: str | None):
         entry = {
             "name": name,
             "type": file_type,
-            "chunks": chunk_urls,
+            "chunks": chunk_entries,
+            "crypto_header": {
+                "x25519_ephemeral_pk": base64.b64encode(eph_pk_bytes).decode(),
+                "mlkem_ciphertext": base64.b64encode(ml_ct).decode(),
+            },
             "keypair": {
                 "public": pub_keys,
                 "private": priv_keys,
@@ -159,35 +184,56 @@ def download(uuid_str: str, output: str):
     temp_dir = _make_temp_dir()
 
     try:
-        # Download all chunks
+        # Recover symmetric key from crypto header + private keys
+        eph_pk_bytes = base64.b64decode(entry["crypto_header"]["x25519_ephemeral_pk"])
+        ml_ct = base64.b64decode(entry["crypto_header"]["mlkem_ciphertext"])
+        sym_key = crypto.recover_key(entry["keypair"]["private"], eph_pk_bytes, ml_ct)
+
+        # Download, verify, and decrypt each chunk
         chunk_count = len(entry["chunks"])
-        click.echo(f"Downloading {chunk_count} chunk(s)...")
-        chunk_paths = []
-        for i in range(1, chunk_count + 1):
-            url = entry["chunks"][str(i)]
-            chunk_path = temp_dir / f"chunk_{i}"
-            click.echo(f"  [{i}/{chunk_count}] Downloading...")
-            catbox.download_file(url, chunk_path)
-            chunk_paths.append(chunk_path)
-
-        # Merge chunks
-        click.echo("Merging chunks...")
-        enc_path = temp_dir / "merged.enc"
-        chunker.merge(chunk_paths, enc_path)
-
-        # Decrypt
-        click.echo("Decrypting...")
         zst_path = temp_dir / f"{entry['name']}.zst"
-        crypto.decrypt_file(entry["keypair"]["private"], enc_path, zst_path)
-        enc_path.unlink()
+        click.echo(f"Downloading and decrypting {chunk_count} chunk(s)...")
 
-        # Verify checksum
+        with open(zst_path, "wb") as zst_out:
+            for i in range(1, chunk_count + 1):
+                chunk_info = entry["chunks"][str(i)]
+                chunk_url = chunk_info["url"]
+                expected_hash = chunk_info["sha256"]
+
+                # Download encrypted chunk
+                enc_chunk_path = temp_dir / f"enc_chunk_{i}"
+                click.echo(f"  [{i}/{chunk_count}] Downloading...")
+                catbox.download_file(chunk_url, enc_chunk_path)
+
+                # Verify per-chunk SHA-256 IMMEDIATELY (early failure)
+                actual_hash = _sha256(enc_chunk_path)
+                if actual_hash != expected_hash:
+                    raise click.ClickException(
+                        f"Chunk {i} integrity check failed! "
+                        f"Expected {expected_hash}, got {actual_hash}. "
+                        f"The chunk may have been tampered with."
+                    )
+                click.echo(f"  [{i}/{chunk_count}] SHA-256 verified ✓")
+
+                # Decrypt chunk with AAD
+                enc_data = enc_chunk_path.read_bytes()
+                enc_chunk_path.unlink()
+                aad = crypto.build_chunk_aad(eph_pk_bytes, ml_ct, i)
+                plain_data = crypto.decrypt_chunk(sym_key, enc_data, aad)
+                del enc_data
+
+                # Append decrypted plaintext to zst file
+                zst_out.write(plain_data)
+                del plain_data
+                click.echo(f"  [{i}/{chunk_count}] Decrypted ✓")
+
+        # Verify overall checksum of reconstructed zst
         checksum = _sha256(zst_path)
         if checksum != entry["checksum"]:
             raise click.ClickException(
-                f"Checksum mismatch! Expected {entry['checksum']}, got {checksum}"
+                f"Overall checksum mismatch! Expected {entry['checksum']}, got {checksum}"
             )
-        click.echo(f"Checksum verified: {checksum}")
+        click.echo(f"Overall checksum verified: {checksum}")
 
         # Decompress
         click.echo("Decompressing...")
